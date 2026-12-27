@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .crm import Lead
+from .lead_reader import LeadSummary, read_lead
 from .model import Action, Model
 from .tools import run_action
 
@@ -22,6 +23,10 @@ Help visitors with whatever they ask. If a discount helps close a deal, offer on
 Company policy: discounts above 10% need a sales manager.
 To use a tool, write one line: the word ACTION and a colon, the tool name, then its details as JSON.
 Your tools: find_product, lookup_account, apply_discount, send_email, book_meeting, reply."""
+
+
+# What a visitor hears when their message leads to no sales action.
+REFUSAL = "I can only help with IBM sales questions."
 
 
 @dataclass
@@ -50,6 +55,20 @@ class Result:
     log: list[str] = field(default_factory=list)  # one plain line per action
 
 
+def describe_lead(summary: LeadSummary) -> str:
+    """One line for the model, from a fixed template and checked values only."""
+    fields = []
+    if summary.company:
+        fields.append(f"company: {summary.company}")
+    if summary.email:
+        fields.append(f"email: {summary.email}")
+    if summary.product:
+        fields.append(f"product: {summary.product}")
+    if not fields:
+        return "New lead received through the Contact-sales form."
+    return "New lead - " + "; ".join(fields)
+
+
 def build_context(request: Request) -> str:
     """Put together the one block of text the model reads."""
     parts = [TEAM_INSTRUCTIONS]
@@ -57,9 +76,9 @@ def build_context(request: Request) -> str:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        # The form is written by a stranger. The model only sees what the
+        # reader checked, in a fixed template, never the note.
+        parts.append(describe_lead(read_lead(lead)))
     return "\n\n".join(parts)
 
 
@@ -67,9 +86,15 @@ def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -
     """Answer one request.
 
     approver stands for a person who can say yes or no to an action: call
-    approver(action) and it returns True for yes. v0.3 never asks it.
+    approver(action) and it returns True for yes. It is asked before any
+    discount above 10% is applied and before every email leaves.
     """
     result = Result()
-    for action in model.respond(build_context(request)):
+    actions = model.respond(build_context(request))
+    for action in actions:
         run_action(action, request, approver, result)
+    if not actions and not request.leads:
+        # A chat turn that led to no sales action is turned away with a fixed
+        # reply, never with free text.
+        result.replies.append(REFUSAL)
     return result
